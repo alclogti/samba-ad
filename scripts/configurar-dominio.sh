@@ -100,6 +100,81 @@ keytab_has_host_principal() {
 }
 
 # ------------------------------------------------------------------------------
+# Lista os nomes de OUTRAS máquinas presentes no keytab local.
+#
+# Uma máquina clonada de outra já ingressada traz o /etc/krb5.keytab da original.
+# O adcli join só confere o principal desta máquina e acrescenta as entradas novas
+# ao lado das antigas; depois disso o adcli passa a usar o nome da original ao
+# renovar a senha (dNSHostName e SPN recusados pelo AD).
+# ------------------------------------------------------------------------------
+keytab_foreign_hosts() {
+  [ -f /etc/krb5.keytab ] || return 0
+  klist -k /etc/krb5.keytab 2>/dev/null | awk -v me="$(echo "$HOST_SHORT" | tr '[:upper:]' '[:lower:]')" '
+    NR > 3 {
+      p = tolower($2)
+      sub(/@.*/, "", p)
+      sub(/^[^\/]*\//, "", p)
+      sub(/\$$/, "", p)
+      sub(/\..*/, "", p)
+      if (p != "" && p != me) print p
+    }' | sort -u
+}
+
+# ------------------------------------------------------------------------------
+# Interrompe se o keytab tiver principals de outra máquina (clone).
+# ------------------------------------------------------------------------------
+check_keytab_not_cloned() {
+  local foreign
+  foreign="$(keytab_foreign_hosts)"
+  [ -z "$foreign" ] && return 0
+
+  warn "O /etc/krb5.keytab tem principals de outra(s) máquina(s): $(echo "$foreign" | tr '\n' ' ')"
+  warn "Esta máquina parece ser clone de outra já ingressada no domínio."
+  warn "Guarde o keytab e rode este script de novo, que fará o ingresso do zero:"
+  warn "  sudo mv /etc/krb5.keytab /etc/krb5.keytab.clone-\$(date +%Y%m%d-%H%M)"
+  warn "Confira também o ID do AnyDesk (/etc/anydesk), que vem junto no clone."
+  die "Keytab de outra máquina; nada foi alterado no domínio."
+}
+
+# ------------------------------------------------------------------------------
+# Mantém o Samba (winbind) com a mesma senha de máquina que o SSSD.
+#
+# A máquina entra no domínio pelo SSSD (adcli/realmd) e pelo Samba (net ads join),
+# com a mesma conta de máquina. O SSSD troca a senha a cada 30 dias e, por padrão,
+# grava só no keytab; o Samba fica com a senha antiga em secrets.tdb, o winbind
+# perde o canal com o DC e o compartilhamento Scanner para de aceitar usuários do
+# domínio. Com esta opção, toda troca feita pelo SSSD também atualiza o Samba.
+# A outra metade está em configure_samba_domain_member: machine password timeout = 0,
+# para que só o SSSD troque a senha.
+# ------------------------------------------------------------------------------
+configure_sssd_samba_password_sync() {
+  local conf="/etc/sssd/sssd.conf"
+
+  if [ ! -f "$conf" ]; then
+    warn "${conf} não existe; não foi possível ligar ad_update_samba_machine_account_password."
+    return 0
+  fi
+
+  if grep -Eqi "^[[:space:]]*ad_update_samba_machine_account_password[[:space:]]*=[[:space:]]*true" "$conf"; then
+    log "SSSD já atualiza a senha de máquina no Samba."
+    return 0
+  fi
+
+  if grep -Eqi "^[[:space:]]*ad_update_samba_machine_account_password[[:space:]]*=" "$conf"; then
+    sed -i -E "s|^[[:space:]]*ad_update_samba_machine_account_password[[:space:]]*=.*|ad_update_samba_machine_account_password = true|I" "$conf"
+  elif grep -Fqi "[domain/${DOMAIN}]" "$conf"; then
+    sed -i "/^\[domain\/${DOMAIN}\]/Ia ad_update_samba_machine_account_password = true" "$conf"
+  else
+    warn "Seção [domain/${DOMAIN}] não encontrada em ${conf}."
+    return 0
+  fi
+
+  chmod 600 "$conf"
+  log "SSSD passa a atualizar a senha de máquina também no Samba."
+  ensure_service_running sssd
+}
+
+# ------------------------------------------------------------------------------
 # Habilita, inicia e reinicia um serviço quando ele existe no sistema.
 # ------------------------------------------------------------------------------
 ensure_service_running() {
@@ -599,6 +674,10 @@ configure_samba_domain_member() {
   set_smb_global_option "security" "ADS"
   set_smb_global_option "kerberos method" "secrets and keytab"
 
+  # Só o SSSD troca a senha da conta de máquina (ver configure_sssd_samba_password_sync).
+  # Se o winbind também trocasse, o keytab do SSSD ficaria com a senha antiga.
+  set_smb_global_option "machine password timeout" "0"
+
   # Prefere o DC saudável/correto nos fluxos Samba/Winbind.
   # Isso evita que a estação escolha automaticamente um DC antigo/instável via SRV DNS.
   set_smb_global_option "password server" "$AD_NAME"
@@ -776,6 +855,28 @@ validate_result() {
     warn "Keytab não contém o principal esperado."
   fi
 
+  if grep -Eqi "^[[:space:]]*ad_update_samba_machine_account_password[[:space:]]*=[[:space:]]*true" /etc/sssd/sssd.conf 2>/dev/null; then
+    log "SSSD atualiza a senha de máquina no Samba."
+  else
+    warn "sssd.conf sem ad_update_samba_machine_account_password = true: o winbind vai perder o canal na próxima troca de senha."
+  fi
+
+  if [ "$(testparm -s --parameter-name='machine password timeout' 2>/dev/null)" = "0" ]; then
+    log "Samba não troca a senha de máquina (machine password timeout = 0)."
+  else
+    warn "machine password timeout diferente de 0 no smb.conf."
+  fi
+
+  if wbinfo -t >/dev/null 2>&1; then
+    log "Canal seguro do winbind OK (wbinfo -t)."
+  else
+    warn "wbinfo -t falhou: o Samba não está com a senha atual da conta de máquina."
+  fi
+
+  if [ -n "$(keytab_foreign_hosts)" ]; then
+    warn "Keytab com principals de outra máquina: $(keytab_foreign_hosts | tr '\n' ' ')"
+  fi
+
   if getent group "$DOMAIN_USERS_GROUP" >/dev/null 2>&1; then
     log "Grupo resolvido: ${DOMAIN_USERS_GROUP}"
   else
@@ -866,10 +967,12 @@ main() {
   configure_mkhomedir
   install_logon_script
   install_autostart
+  check_keytab_not_cloned
 
   if realm_is_joined && keytab_has_host_principal; then
     log "Máquina já está integrada ao domínio e registrada no realmd."
     ensure_service_running sssd
+    configure_sssd_samba_password_sync
     configure_smb_share
     register_dns_record
     validate_result
@@ -886,6 +989,7 @@ main() {
     warn "Corrija o DC problemático ou remova o SRV incorreto para estabilizar."
   fi
 
+  configure_sssd_samba_password_sync
   configure_smb_share
   register_dns_record
   validate_result
