@@ -10,6 +10,8 @@ Este projeto automatiza a integração do Ubuntu 24.04 com um domínio Samba Act
 - Ajusta o **FQDN local** em `/etc/hosts` para resolver o hostname corretamente.
 - Ingressa a máquina no domínio via **adcli** e **realmd**.
 - Configura o **Samba** como membro do domínio AD (com mapeamento RID, valid users, password server preferencial, etc.).
+- Mantém **uma senha de máquina só** para o SSSD e o Samba: o SSSD troca a senha a cada 30 dias e atualiza também o Samba (`ad_update_samba_machine_account_password = true`), e o Samba não troca por conta própria (`machine password timeout = 0`). Sem isso, o winbind perde o canal com o DC depois da primeira troca e o compartilhamento **Scanner** para de aceitar usuários do domínio.
+- **Para** se a máquina for clone de outra já ingressada (keytab com principals de outra máquina), e explica como seguir.
 - Instala um **script de logon mestre** (`/usr/local/bin/logon_linux.sh`) que:
   - Cria um **link simbólico** na área de trabalho para o compartilhamento **Scanner**.
   - Baixa e executa scripts `.sh` adicionais do **NETLOGON** do AD.
@@ -18,7 +20,7 @@ Este projeto automatiza a integração do Ubuntu 24.04 com um domínio Samba Act
 - Cria e configura uma pasta **compartilhada SMB** (`Scanner` em `/srv/samba/scanner`) com acesso para **Domain Users**.
 - Registra/atualiza o registro **DNS A** da máquina no DNS do AD via Kerberos/nsupdate.
 - Executa **validações finais** e exibe diagnósticos (realm, keytab, winbind, ACLs, etc.).
-- É **idempotente**: pode ser reexecutado várias vezes sem duplicar configurações.
+- É **idempotente**: pode ser reexecutado várias vezes sem duplicar configurações. Rodar de novo numa estação já ingressada aplica as correções acima.
 
 ## Como usar
 
